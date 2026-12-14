@@ -14,7 +14,7 @@ from unittest import mock
 
 import main
 import server
-from demo import DEMO_AIRPORT, DemoMapsClient, create_demo_agent
+from demo import DEMO_AIRPORT, DemoMapsClient, build_demo_database, create_demo_agent
 
 LIVE_SETTINGS = {
     "OPENAI_API_KEY": "test-openai-key",
@@ -67,6 +67,7 @@ class StartupTests(DemoTestCase):
         self.assertIn("<h1>CondoGPT</h1>", page)
         self.assertIn("Offline demo: synthetic data", page)
         self.assertNotIn("maps.googleapis.com", page)
+        self.assertNotIn("cdn.jsdelivr.net", page)
         self.assertEqual(self.app.config["CONDO_GPT_MODE"], "demo")
 
     def test_demo_mode_can_be_selected_by_environment_variable(self):
@@ -135,6 +136,63 @@ class SampleRequestTests(DemoTestCase):
         page = self.ask("How far is Example Tower from the airport?")
         self.assertEqual(self.maps.calls, [("directions", "10.1001,-20.2001", DEMO_AIRPORT, "driving")])
         self.assertIn("is 12.4 km, and it takes approximately 19 mins by car", page)
+
+    def test_building_lookup_resolves_typos_and_partial_addresses(self):
+        self.assertIn("Found <strong>Example Tower</strong> (100 Example Avenue).",
+                      self.ask("Find building Exampel Tower"))
+        self.assertIn("Found <strong>Sample Residences</strong> (200 Sample Street).",
+                      self.ask("Find building 200 Sample"))
+
+    def test_building_lookup_uses_sql_eligibility_rules(self):
+        self.assertIn("The matched building is unavailable in the demo.", self.ask("Find building Demo Lofts"))
+
+    def test_building_lookup_reads_the_selected_sqlite_row(self):
+        with sqlite3.connect(self.db_path) as connection:
+            connection.execute("UPDATE core_condobuilding SET address = '105 Example Avenue' WHERE id = 1")
+        connection.close()
+        self.assertIn("Found <strong>Example Tower</strong> (105 Example Avenue).",
+                      self.ask("Find building Exampel Tower"))
+
+    def test_building_lookup_reports_no_match_for_a_conflicting_house_number(self):
+        self.assertIn("No building matched.", self.ask("Find building 999 Example Ave"))
+
+    def use_shared_street_fixture(self):
+        def add_building(path):
+            build_demo_database(path)
+            with sqlite3.connect(path) as connection:
+                connection.execute("INSERT INTO core_condomarket (id, name) VALUES (3, 'Miami-Dade')")
+                connection.executemany(
+                    "INSERT INTO core_condobuilding (id, address, alt_name, market_id, approved) "
+                    "VALUES (?, ?, ?, ?, ?)",
+                    (
+                        (4, "110 Example Avenue", "West Tower", 1, 1),
+                        (5, "120 Example Avenue", "Unapproved Tower", 1, 0),
+                        (6, "130 Example Avenue", "Excluded Market Tower", 3, 1),
+                    ),
+                )
+            connection.close()
+
+        with mock.patch("demo.build_demo_database", side_effect=add_building):
+            agent = create_demo_agent(self.db_path, maps_client=self.maps)
+        self.client = server.create_app(mode="demo", environ={}, agent=agent).test_client()
+
+    def test_building_lookup_asks_for_a_house_number_on_a_shared_street(self):
+        self.use_shared_street_fixture()
+        page = self.ask("Find building Example Avenue")
+        self.assertIn("Which building did you mean?", page)
+        self.assertIn("Example Tower (100 Example Avenue)", page)
+        self.assertIn("West Tower (110 Example Avenue)", page)
+        for excluded in ("Unapproved Tower", "120 Example Avenue", "Excluded Market Tower", "130 Example Avenue"):
+            self.assertNotIn(excluded, page)
+
+    def test_building_lookup_resolves_a_shared_street_with_only_one_eligible_building(self):
+        self.use_shared_street_fixture()
+        with sqlite3.connect(self.db_path) as connection:
+            connection.execute("UPDATE core_condobuilding SET approved = 0 WHERE id = 4")
+        connection.close()
+        page = self.ask("Find building Example Avenue")
+        self.assertIn("Found <strong>Example Tower</strong> (100 Example Avenue).", page)
+        self.assertNotIn("Which building did you mean?", page)
 
     def test_follow_up_question_uses_conversation_history(self):
         self.ask("What is the most recent sale?")

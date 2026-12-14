@@ -8,7 +8,7 @@ contain the synthetic schema and no rows. Only the external services are replace
 - ``DemoChatModel`` stands in for OpenAI's chat model. It recognises the questions in
   ``DEMO_QUESTIONS``, requests fixed SQLite queries through the real ``sql_db_query``
   tool, and writes its answer from the rows the tool returns.
-- ``DeterministicFakeEmbedding`` stands in for OpenAI embeddings in the retriever.
+- The building lookup uses local name and address matching.
 - ``DemoMapsClient`` stands in for the Google Maps client with fixed responses.
 """
 
@@ -17,7 +17,6 @@ import json
 import sqlite3
 from pathlib import Path
 
-from langchain_core.embeddings import DeterministicFakeEmbedding
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
@@ -66,6 +65,7 @@ DEMO_QUESTIONS = (
     "Show a chart of sales volume by building",
     "Show a map of the buildings",
     "How far is Example Tower from the airport?",
+    "Find building Example Tower",
 )
 
 
@@ -102,9 +102,39 @@ def _question_text(content):
     return text.strip()
 
 
+def building_lookup_sql(building_ids):
+    ids = ", ".join(f"{building_id:d}" for building_id in building_ids)
+    return (
+        "SELECT b.id, b.alt_name, b.address FROM core_condobuilding b "
+        "JOIN core_condomarket m ON m.id = b.market_id "
+        f"WHERE b.approved = 1 AND m.name <> 'Miami-Dade' AND b.id IN ({ids}) ORDER BY b.id"
+    )
+
+
+def _find_building(query, results):
+    if not results:
+        return "search_proper_nouns", {"query": query}
+    if len(results) == 1:
+        matches = json.loads(results[0])
+        if not matches:
+            return "No building matched. Try a fuller name or street address."
+        return "sql_db_query", {"query": building_lookup_sql(match["id"] for match in matches)}
+    rows = _rows(results[1])
+    if not rows:
+        return "The matched building is unavailable in the demo."
+    if len(rows) > 1:
+        choices = "\n".join(f"- {name} ({address})" if name else f"- {address}" for _, name, address in rows)
+        return "Which building did you mean?\n\n" + choices
+    _, name, address = rows[0]
+    return f"Found **{name}** ({address})." if name else f"Found **{address}**."
+
+
 def _plan(question, results):
     """Return the next tool call as ``(name, args)``, or the final answer as a string."""
     q = question.lower()
+
+    if q == "find building" or q.startswith("find building "):
+        return _find_building(question[len("find building"):].strip(), results)
 
     if "recent sale" in q:
         if not results:
@@ -220,6 +250,6 @@ def create_demo_agent(db_path, maps_client=None):
     return build_agent(
         db,
         DemoChatModel(),
-        embeddings=DeterministicFakeEmbedding(size=64),
         maps_client=maps_client or DemoMapsClient(),
+        local_building_lookup=True,
     )

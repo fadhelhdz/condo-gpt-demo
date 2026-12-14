@@ -3,7 +3,9 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    {% if not demo_mode %}
     <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+    {% endif %}
     {% if gmaps_api_key %}
     <script
       src="https://maps.googleapis.com/maps/api/js?key={{gmaps_api_key}}&callback=initMap&libraries=maps,marker&v=beta"
@@ -191,6 +193,36 @@
           return JSON.parse(element.textContent);
         }
 
+        {% if demo_mode %}
+        document.querySelectorAll("script[data-chart]").forEach(function (element) {
+          var spec = readSpec(element);
+          var canvas = document.getElementById(element.dataset.chart);
+          var values = spec.datasets[0].data;
+          var low = Math.min(0, ...values);
+          var range = (Math.max(0, ...values) - low) || 1;
+          var scale = function (value) { return 16 + (value - low) * 548 / range; };
+          var format = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD", maximumFractionDigits: 0 });
+          canvas.width = 580;
+          canvas.height = 56 + 54 * values.length;
+          canvas.style.maxWidth = "100%";
+          canvas.setAttribute("role", "img");
+          canvas.setAttribute("aria-label", spec.title + ". " + spec.labels.map(function (label, index) {
+            return label + " " + format.format(values[index]);
+          }).join(", "));
+
+          var context = canvas.getContext("2d");
+          context.font = "16px sans-serif";
+          context.fillStyle = "#172b38";
+          context.fillText(spec.title, 16, 28, 548);
+          values.forEach(function (value, index) {
+            var y = 52 + 54 * index;
+            context.fillStyle = "#172b38";
+            context.fillText(spec.labels[index] + " · " + format.format(value), 16, y, 548);
+            context.fillStyle = "#237397";
+            context.fillRect(Math.min(scale(0), scale(value)), y + 8, Math.abs(scale(value) - scale(0)), 16);
+          });
+        });
+        {% else %}
         if (typeof Chart !== "undefined") {
           document.querySelectorAll("script[data-chart]").forEach(function (element) {
             var spec = readSpec(element);
@@ -201,6 +233,7 @@
             });
           });
         }
+        {% endif %}
 
         window.initMap = function () {
           document.querySelectorAll("script[data-map]").forEach(function (element) {

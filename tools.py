@@ -1,6 +1,8 @@
 import os
 import re
 import ast
+import json
+from dataclasses import asdict
 from typing import Any
 
 from pydantic import BaseModel, Field
@@ -8,7 +10,9 @@ from pydantic import BaseModel, Field
 from langchain_community.vectorstores import FAISS
 from langchain.agents.agent_toolkits import create_retriever_tool
 from langchain_community.agent_toolkits import SQLDatabaseToolkit
-from langchain.tools import BaseTool
+from langchain.tools import BaseTool, StructuredTool
+
+from building_lookup import BuildingLookup
 
 
 class GeoCodingTool(BaseTool):
@@ -53,40 +57,54 @@ class DirectionsTool(BaseTool):
         except Exception as e:
             return f"An error occured while fetching directions: {str(e)}"
 
-# def query_as_list(db, query):
-#     res = db.run(query)
-#     return ast.literal_eval(res)[0]
+def legacy_lookup_text(value):
+    return re.sub(r"\b\d+\b", "", value).strip()
 
 def query_as_list(db, query):
     res = db.run(query)
     res = [el for sub in ast.literal_eval(res) for el in sub if el]
-    res = [re.sub(r"\b\d+\b", "", string).strip() for string in res]
+    res = [legacy_lookup_text(value) for value in res]
     return list(set(res))
 
-def setup_tools(db, llm, embeddings=None, maps_client=None):
-    """Build the agent's tools.
+def create_faiss_retriever(db, embeddings):
+    addresses = query_as_list(db, "SELECT address FROM core_condobuilding")
+    alt_names = query_as_list(db, "SELECT alt_name FROM core_condobuilding")
+    vector_db = FAISS.from_texts(alt_names + addresses, embeddings)
+    return vector_db.as_retriever(search_kwargs={"k": 5})
 
-    Without arguments, the embeddings come from OpenAI and the maps client from
-    Google Maps with GPLACES_API_KEY. Demo mode and tests pass offline stand-ins.
-    """
-    if embeddings is None:
-        from langchain_openai import OpenAIEmbeddings
 
-        embeddings = OpenAIEmbeddings()
+def create_building_lookup_tool(lookup):
+    def search_buildings(query: str) -> str:
+        return json.dumps([asdict(building) for building in lookup.match(query)])
+
+    return StructuredTool.from_function(
+        search_buildings,
+        name="search_proper_nouns",
+        description=("Look up a building by name or address. One result gives its database ID, name and address. "
+                     "Multiple results require clarification. An empty list means no match."),
+    )
+
+
+def setup_tools(db, llm, embeddings=None, maps_client=None, *, local_building_lookup=False):
+    """Build the agent's tools with the configured building lookup and Maps client."""
     if maps_client is None:
         from googlemaps import Client as GoogleMaps
 
         maps_client = GoogleMaps(os.getenv("GPLACES_API_KEY"))
 
-    addresses = query_as_list(db, "SELECT address FROM core_condobuilding")
-    alt_names = query_as_list(db, "SELECT alt_name FROM core_condobuilding")
-    vector_db = FAISS.from_texts(alt_names + addresses, embeddings)
-    retriever = vector_db.as_retriever(search_kwargs={"k":5})
-    description = """Use to look up values to filter on. Input is an approximate spelling of the proper noun, output is a valid proper nouns. Use the most similar to the search"""
-    retriever_tool = create_retriever_tool(
-        retriever,
-        name="search_proper_nouns",
-        description=description)
+    if local_building_lookup:
+        retriever_tool = create_building_lookup_tool(BuildingLookup.from_database(db))
+    else:
+        if embeddings is None:
+            from langchain_openai import OpenAIEmbeddings
+
+            embeddings = OpenAIEmbeddings()
+        retriever_tool = create_retriever_tool(
+            create_faiss_retriever(db, embeddings),
+            name="search_proper_nouns",
+            description=("Use to look up values to filter on. Input is an approximate spelling of the proper noun, "
+                         "output is a valid proper nouns. Use the most similar to the search"),
+        )
     toolkit = SQLDatabaseToolkit(db=db, llm=llm)
     tools = toolkit.get_tools()
     tools.append(retriever_tool)

@@ -16,6 +16,7 @@ The demo and the offline tests are what this repository verifies. Live mode has 
 | [`server.py`](server.py) | Flask app factory `create_app()`, mode selection and the chat page |
 | [`main.py`](main.py) | Agent setup (`build_agent`, `create_live_agent`), the schema-only database connection and prompt (`connect_database`, `build_system_prompt`), live settings check, and processing of the agent's answers |
 | [`tools.py`](tools.py) | SQL toolkit, proper-noun retriever and Google Maps geocoding and directions tools |
+| [`building_lookup.py`](building_lookup.py) | Local building-name and address matching |
 | [`prefix.py`](prefix.py), [`boilerplate.py`](boilerplate.py) | The agent's rules (`SQL_INSTRUCTIONS`) and example SQL. They hold no table definitions or rows |
 | [`rendering.py`](rendering.py) | Sanitizing of the model's text and validation of its chart and map data |
 | [`templates/index.html`](templates/index.html) | Chat page |
@@ -43,23 +44,25 @@ Open http://127.0.0.1:5000 and ask one of the demo questions:
 | Show a chart of sales volume by building | A bar chart of the two approved buildings |
 | Show a map of the buildings | The two approved buildings' markers, listed because the demo has no Google Maps key |
 | How far is Example Tower from the airport? | 12.4 km, about 19 minutes by car, from the Maps stand-in |
+| Find building Exampel Tower | Example Tower (100 Example Avenue), fetched from SQLite |
 
 Other questions get a list of the supported ones. At startup, the demo builds its database at `instance/condo_demo.sqlite`, which is Git-ignored. Set `CONDO_GPT_DEMO_DB` to use another path.
 
 ### What the demo replaces
 
-The demo runs the app's real agent graph, system prompt, SQL tools, retriever, Maps tools and answer processing. Only the external services are replaced:
+The demo runs the app's agent graph, system prompt, SQL tools, Maps tools and answer processing with local data and tools.
 
 | Integration | Live | Demo |
 | --- | --- | --- |
 | Database | PostgreSQL | SQLite file built from [`demo/condo_demo.sql`](demo/condo_demo.sql) |
-| Chat model | OpenAI `gpt-4o-mini` | `DemoChatModel`: recognises the five demo questions, requests fixed SQL through the real `sql_db_query` tool and writes the answer from the rows it returns |
-| Embeddings for the proper-noun retriever | OpenAI embeddings | LangChain's `DeterministicFakeEmbedding` |
+| Chat model | OpenAI `gpt-4o-mini` | `DemoChatModel` recognises the demo questions and writes answers from the rows returned by `sql_db_query` |
+| Building lookup | FAISS with OpenAI embeddings | Normalized exact and fuzzy matching against local building names and addresses |
 | Geocoding and directions | Google Maps client | `DemoMapsClient` with fixed coordinates and a fixed distance |
 | Google Maps script in the page | Loaded with `GMAPS_API_KEY` | Not loaded |
+| Charts | Chart.js | The page draws the sales volume bar chart directly on a canvas |
 | System prompt | Shared rules and the `CREATE TABLE` statements of the eight tables in `main.LIVE_TABLES`, read from PostgreSQL | Shared rules and the `CREATE TABLE` statements read from the synthetic database |
 
-The synthetic database was written by hand. Its table and column names follow the original application's schema, reduced to the columns the demo uses. All markets, buildings, addresses, coordinates and sales are invented. It includes a blacklisted sale and a building that is not approved, so the answers show that the app's filtering rules are applied. The page still loads Chart.js from a CDN in the browser.
+The synthetic database was written by hand. Its table and column names follow the original application's schema, reduced to the columns the demo uses. All markets, buildings, addresses, coordinates and sales are invented. It includes a blacklisted sale and a building that is not approved, so the answers show that the app's filtering rules are applied.
 
 Both modes open their database with `main.connect_database`, which sets LangChain's `sample_rows_in_table_info` to 0. LangChain's default adds three rows per table to its table info, which is used for the system prompt and returned by the agent's `sql_db_schema` tool. With the setting at 0, both contain only `CREATE TABLE` statements. `build_agent` refuses a database opened without it.
 
@@ -67,12 +70,41 @@ Both modes open their database with `main.connect_database`, which sets LangChai
 
 The demo shows that the app's own code works end to end without external services:
 
-- the Flask app starts without credentials, and the agent graph, system prompt, SQL tools, proper-noun retriever and Maps tools are built the same way as in live mode;
+- the Flask app starts without credentials and runs the agent graph, system prompt, SQL tools, local building retriever and Maps stand-ins;
 - the tool calls run real SQL against a database, and the answers come from the rows the queries return, with blacklisted sales and unapproved buildings filtered out;
 - chart and map answers are validated and drawn by the app, not by HTML from the model;
 - the prompt and the schema tool contain table definitions and no rows.
 
-It does not show how well a real model answers. `DemoChatModel` is scripted: it recognises the five questions above and requests fixed SQL, so the demo says nothing about the SQL that OpenAI's model would write.
+`DemoChatModel` uses scripted queries. The benchmark below measures building lookup on that offline path.
+
+### Building lookup benchmark
+
+```bash
+.venv/Scripts/python -m demo.benchmark_retrieval
+```
+
+The benchmark seeds an in-memory SQLite database with the three demo buildings and four additional synthetic buildings. It uses 32 fixed queries covering stored aliases (`alt_name`), shortened names, partial or abbreviated addresses, typos, ambiguous matches and unknown inputs. It prints the expected building ID and each method's candidates for every query.
+
+The FAISS baseline uses the previous demo index, which strips standalone numbers and uses 64-dimensional `DeterministicFakeEmbedding` vectors. Its first result counts as a top-1 hit if the returned text maps to exactly the expected building. Exact matching normalizes case, punctuation and address suffix abbreviations. Fuzzy matching adds whole-token fragments and character similarity and keeps house numbers. It returns candidates that tie or score within 0.05 of each other. Character similarity must reach 0.78. Both local methods use the same names and addresses.
+
+| Query type | FAISS top-1 | Exact top-1 | Fuzzy top-1 |
+| --- | ---: | ---: | ---: |
+| Alias | 2/7 | 4/7 | 6/7 |
+| Address | 1/8 | 5/8 | 8/8 |
+| Typo | 1/7 | 0/7 | 7/7 |
+| **Overall** | **4/22 (18.2%)** | **9/22 (40.9%)** | **21/22 (95.5%)** |
+| Correct SQLite result | 4/22 | 9/22 | 21/22 |
+
+For a selected ID, the benchmark runs the same lookup SQL as `Find building` and checks the returned ID, name and full address. A successful check requires the expected ID and the expected SQL result. The query `110 Example Ave.` selects Example Tower West at 110 Example Avenue. Selecting the unapproved Demo Lofts correctly yields zero rows.
+
+The benchmark uses the same rule for all three methods. Zero candidate IDs or multiple candidate IDs count as no unique selection. A FAISS result can map to several buildings when they share a name or a street address with the house number removed.
+
+| Queries requiring no selection | FAISS | Exact | Fuzzy |
+| --- | ---: | ---: | ---: |
+| Ambiguous | 3/6 | 6/6 | 6/6 |
+| Unknown | 0/4 | 4/4 | 3/4 |
+
+The fuzzy matcher returns both candidates for queries such as `Example Avenue` and `Harbor House`. In the demo, SQLite applies the approval and market filters before the app displays candidates. One eligible result is shown directly, and multiple eligible results prompt for clarification. The matcher leaves `ET` unresolved because the database has no alias for that acronym, and it incorrectly resolves `Sample Residences North` to Sample Residences. Other unlisted aliases and near-miss names can fail for the same reasons. The scores describe this small synthetic fixture and its fake-embedding baseline. Live mode continues to use FAISS with OpenAI embeddings.
 
 ## Rendering Model Output
 
@@ -94,7 +126,7 @@ The page does not trust HTML from the model:
 .venv/Scripts/python -m unittest -v
 ```
 
-The 37 tests run offline. Network connections are blocked while they run, so any attempt to reach OpenAI, Google Maps or a database server fails the run. They check:
+The tests run offline. The app and prompt test modules block network connections. They check:
 
 - **Startup:** the demo starts without credentials, renders the page without the Google Maps script, can be selected with `CONDO_GPT_MODE`, and builds the synthetic database. An unknown mode is rejected.
 - **Sample requests:**
@@ -102,6 +134,7 @@ The 37 tests run offline. Network connections are blocked while they run, so any
   - the chart and map are drawn from validated JSON by the page template;
   - the answer changes when the database changes;
   - the directions question calls the Maps stand-in with the building's coordinates from the database;
+  - building lookup follows typos and partial addresses to SQLite, handles approval and unknown inputs, and asks for clarification on a shared street;
   - follow-up questions and "Clear Memory" work.
 - **Live configuration:**
   - without settings, live mode stops before connecting to anything and names every missing variable;
@@ -119,7 +152,7 @@ The 37 tests run offline. Network connections are blocked while they run, so any
   - map labels are escaped.
 - **Imports:** the modules import without credentials.
 
-Verified on 2026-12-11 with Python 3.11.15: all 37 tests passed. The demo server started with the command above and returned the expected answers to "What is the most recent sale?" and "Show a chart of sales volume by building" over HTTP.
+All 43 tests passed with Python 3.11.15. The demo server was also checked over HTTP on 2026-12-11 with "What is the most recent sale?" and "Show a chart of sales volume by building".
 
 ## Live Mode
 

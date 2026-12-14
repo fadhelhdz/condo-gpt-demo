@@ -66,13 +66,14 @@ def build_system_prompt(db, table_names=None):
     return instructions + "Only use the following tables:\n\n" + tables + "\n"
 
 
-def build_agent(db, llm, embeddings=None, maps_client=None, table_names=None):
-    """Create the SQL agent for ``db`` with the same rules and tools in live and demo mode."""
+def build_agent(db, llm, embeddings=None, maps_client=None, table_names=None, *, local_building_lookup=False):
+    """Create the SQL agent for ``db`` with shared rules and a configurable building lookup."""
     if includes_sample_rows(db):
         raise ValueError("Open the database with connect_database() so table info has no sample rows.")
     system_message = SystemMessage(content=build_system_prompt(db, table_names))
 
-    tools = setup_tools(db, llm, embeddings=embeddings, maps_client=maps_client)
+    tools = setup_tools(db, llm, embeddings=embeddings, maps_client=maps_client,
+                        local_building_lookup=local_building_lookup)
 
     return create_react_agent(llm, tools, messages_modifier=system_message)
 
